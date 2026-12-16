@@ -41,7 +41,6 @@ locals {
     magento_locales  = var.magento_locales
     magento_edition  = local.cfg.magento.edition
     magento_version  = local.cfg.magento.version
-    code_repo_url    = var.code_repo_url
     install_language = var.install_language
     install_currency = var.install_currency
     install_timezone = var.install_timezone
@@ -75,7 +74,7 @@ data "aws_ssm_parameters_by_path" "env" {
 resource "aws_ssm_parameter" "deploy_ref" {
   name  = "${local.ssm_prefix}/deploy_ref"
   type  = "String"
-  value = var.code_repo_ref
+  value = "none" # lo escribe scripts/deploy.sh (s3://<artifacts>/source/<sha>.tar.gz)
 
   lifecycle {
     ignore_changes = [value] # lo cambia scripts/deploy.sh

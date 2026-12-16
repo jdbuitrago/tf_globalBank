@@ -63,9 +63,6 @@ base_url        = "https://link.gbstagepanama.com/"
 admin_frontname = "admin_bgvni3"
 admin_email     = "linkpromo@globalbank.com.pa"
 magento_locales = "es_PA en_US"
-# Sin code_repo_url: GitHub Actions sube el código del commit a S3 (deploy.sh --source) y la EC2 de deploy
-# lo toma de ahí. No hay token de git ni dependencia de un usuario de GitHub.
-code_repo_url = ""
 
 # CI/CD: GitHub Actions despliega staging al hacer push a la rama staging (OIDC, sin llaves)
 github_repository           = "A7-OMN986-K3/Martech-Magento-GlobalBank"

@@ -4,8 +4,9 @@ Infraestructura (Terraform), AMI base (Packer) y deploy automatizado para Magent
 Reutiliza la VPC y los dos ALB existentes sin modificarlos. Las versiones salen de `magento.infra.yaml`.
 
 **Dos repositorios:** este tiene la infraestructura, la AMI y el mecanismo de deploy. El **código de Magento** vive en
-un repositorio aparte (`code_repo_url`); la EC2 de deploy lo baja en cada deploy. Qué debe tener ese repositorio y
-cómo su CI lanza deploys: [docs/repo-magento.md](docs/repo-magento.md).
+un repositorio aparte (GitHub, rama `staging`); en cada merge, GitHub Actions sube el código del commit a S3 y lanza
+la EC2 de deploy, sin tokens de git. Qué debe tener ese repositorio y cómo funciona su CI:
+[docs/repo-magento.md](docs/repo-magento.md).
 
 ```
 magento.infra.yaml          versiones (fuente única): Ubuntu, Magento, PHP, nginx, Composer, servicios
@@ -22,11 +23,10 @@ ami/bin/                    scripts que quedan en la AMI (/usr/local/bin)
   magento-cron                cron de Magento (respeta la pausa del deploy)
   magento-lifecycle-watch     espera al cron antes de que el ASG apague la instancia
 docs/repo-magento.md        guía para el repositorio de código de Magento
-magento-repo-template/      plantilla del repo de Magento (.gitignore lista blanca, README, workflow GitHub Actions)
 scripts/                    se corren desde tu máquina o CI
   build-ami.sh                hornea la AMI y la publica
   deploy.sh                   lanza un deploy y espera el resultado (independiente de Terraform: se copia al repo de Magento)
-  init-magento-repo.sh        primer commit del repo de Magento (composer.json/lock de la release + config.php de EFS)
+  rollback.sh                 rollback instantáneo a una release ya construida (sin recompilar)
   session.sh                  shell como www-data en una instancia web
   promote-ami.sh              lleva a producción la misma AMI probada en staging
 ```
@@ -52,7 +52,6 @@ Imperva → ALB público :443 → TG varnish → HAProxy (TLS) → Varnish :6081
 | --- | --- | --- |
 | Llaves de repo.magento.com (Composer) | `TF_VAR_composer_public_key` / `TF_VAR_composer_private_key` → secreto `magento-<env>/build` | Solo la EC2 de deploy, en `auth.json` temporal (600) que se borra al terminar. Nunca llegan a la AMI, al artefacto ni a las instancias web. |
 | Repositorios Composer de terceros (Amasty, Mageplaza...) | `TF_VAR_composer_auth_extra_json` → secreto `magento-<env>/build` | Solo la EC2 de deploy (se combina en el mismo `auth.json` temporal) |
-| Token de git del repo de Magento (solo lectura) | `TF_VAR_git_token` → secreto `magento-<env>/build` | Solo la EC2 de deploy |
 | Llave de cifrado del 2.4.3 (si se importa su base) | `TF_VAR_magento_crypt_key` → secreto `magento-<env>/app` | Siembra `env.php`; el deploy la rota después de importar |
 | DB, OpenSearch, Valkey, admin | Generadas por Terraform → secreto `magento-<env>/app` | `magento-render-env` (deploy) |
 
@@ -63,14 +62,13 @@ Las llaves de Composer se crean en commercemarketplace.adobe.com → My profile 
 ### 0. Una sola vez
 - Herramientas locales: Terraform ≥ 1.10, Packer ≥ 1.10, AWS CLI v2, `session-manager-plugin`, `jq`.
 - Bucket de estado con versionado (`envs/<env>.backend.hcl`).
-- Completar `envs/staging.tfvars`: red, ALB, `base_url`, `admin_frontname`, `admin_email`, `code_repo_url`.
+- Completar `envs/staging.tfvars`: red, ALB, `base_url`, `admin_frontname`, `admin_email`, `github_*` (repositorio, rama e IDs del token OIDC).
 - SG del ALB interno: entrada 443 desde la VPC (o desde el SG `magento-staging-varnish`).
 - La zona de la primera subnet debe estar habilitada en los dos ALB.
 
 ### 1. Infraestructura base
 ```bash
 export TF_VAR_composer_public_key=...  TF_VAR_composer_private_key=...
-export TF_VAR_git_token=...            # si el repositorio es privado
 export TF_VAR_magento_crypt_key=...    # si se importa la base del 2.4.3
 
 cd infra/terraform
@@ -114,7 +112,16 @@ Log: `aws logs tail /magento-staging/deploy --follow`. Resultado: parámetro `/m
 - Parches de PHP/nginx/Ubuntu: `scripts/build-ami.sh staging` (hace instance refresh del ASG). Producción **no** se hornea:
   cuando la AMI esté probada en staging, `scripts/promote-ami.sh` publica ese mismo ID en `/magento/production/ami_id`
   (misma cuenta y región; rollback: `scripts/promote-ami.sh <ami anterior>`).
-- Rollback de código: `scripts/deploy.sh staging <commit anterior>`.
+- Rollback de código:
+  - **Instantáneo** (segundos, sin recompilar): `scripts/rollback.sh staging` lista las releases guardadas y
+    `scripts/rollback.sh staging <sha>` activa una. Cambia también el VCL si esa release usaba otro. Verifica la
+    base con `setup:db:status` y, si la release no es compatible (hubo `setup:upgrade` o cambio de módulos
+    después), vuelve sola a la release que estaba.
+  - **Con git** (siempre): `git revert` del commit y push a la rama del ambiente. Hazlo también después de un
+    rollback instantáneo, o el próximo push vuelve a desplegar el código malo.
+  - La base de datos nunca se revierte: un `setup:upgrade` aplicado no se deshace.
+- Releases en S3: se conservan siempre la activa y las 3 más recientes (sin importar su antigüedad); el resto
+  se borra a los 7 días de quedar retirado.
 - Dejar viva la EC2 de deploy para depurar: parámetro `/magento/staging/keep_deploy_instance = 1`.
 
 ## Lo que lleva la AMI base

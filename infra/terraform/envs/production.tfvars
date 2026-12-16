@@ -35,11 +35,8 @@ base_url        = "https://CAMBIAR.midominio.com/"
 admin_frontname = "CAMBIAR_panel"
 admin_email     = "CAMBIAR@midominio.com"
 magento_locales = "es_CO en_US"
-code_repo_url   = "" # repo del CÓDIGO de Magento (aparte de este): https://github.com/<org>/<repo>.git ; vacío = Magento limpio del YAML
-code_repo_ref   = "main"
 # Credenciales: NO van aquí. Antes del apply:
 #   export TF_VAR_composer_public_key=...  TF_VAR_composer_private_key=...
-#   export TF_VAR_git_token=...            (si hay repositorio privado)
 #   export TF_VAR_magento_crypt_key=...    (llave del 2.4.3 si se importa su base)
 # Roles IAM existentes que pueden lanzar deploys (CI del repo de Magento) y entrar por SSM como www-data
 deployer_role_names = []

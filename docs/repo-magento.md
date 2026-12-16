@@ -39,7 +39,7 @@ En la **raíz** del repositorio (la raíz del proyecto Magento):
 
 ## Qué NO debe tener
 
-El `.gitignore` es una **lista blanca** (ver `magento-repo-template/.gitignore`): solo entran `composer.json`,
+El `.gitignore` es una **lista blanca** (ver el `.gitignore` del repositorio de Magento): solo entran `composer.json`,
 `composer.lock`, `app/code`, `app/design`, `app/i18n`, `app/etc/config.php`, `patches/`, `scripts/` y `.github/`.
 `vendor/`, `bin/`, `pub/`, `setup/`, `lib/`, `generated/` y `nginx.conf.sample` los instala `composer install`.
 
@@ -52,6 +52,13 @@ El `.gitignore` es una **lista blanca** (ver `magento-repo-template/.gitignore`)
 Igual que Adobe Commerce Cloud: si el repositorio trae `m2-hotfixes/*.patch`, el deploy los aplica en orden
 alfabético después de `composer install` y antes de compilar. Si un parche no aplica, el deploy falla (no se
 publica una release a medio parchar). Si ya está incluido en la versión, se omite y queda en el log.
+
+## Reglas propias de Varnish
+
+`varnish/custom.vcl` en el repositorio de Magento: el deploy lo inserta en el VCL generado antes de la primera
+subrutina (las subrutinas con el mismo nombre se concatenan, así que esas reglas corren antes que las de
+Magento). Si el VCL no compila, el deploy se detiene antes de cambiar el código. No se edita el VCL en el
+servidor: se pierde y no queda en git.
 
 ## Controles antes del deploy
 
@@ -70,18 +77,14 @@ deshabilitar un módulo = cambiar `config.php` en git). Si cambió, el deploy co
 | --- | --- |
 | Llaves de repo.magento.com | `composer_public_key`, `composer_private_key` |
 | Repositorios Composer de terceros | `composer_auth_extra_json`, por ejemplo `{"http-basic": {"composer.amasty.com": {"username": "...", "password": "..."}}}` |
-| Lectura del repositorio de Magento | No hace falta con GitHub Actions (`--source`). Solo si se usa `code_repo_url`: `git_token` + `git_username` |
+| Lectura del repositorio de Magento | Ninguna: GitHub Actions sube el código a S3 (`--source`); la EC2 de deploy no accede a GitHub |
 
-## Primer commit del repositorio
+## Repositorio
 
-`scripts/init-magento-repo.sh` arma el repositorio con lo que hoy corre en el ambiente: `composer.json` y
-`composer.lock` de la release activa, `config.php` de EFS, la plantilla `magento-repo-template/` (lista blanca,
-README y workflow) y `scripts/deploy.sh`. Crea las ramas `main` y `staging`; no hace push.
-
-```bash
-scripts/init-magento-repo.sh staging ~/src/Martech-Magento-GlobalBank \
-  https://github.com/A7-OMN986-K3/Martech-Magento-GlobalBank.git
-```
+`https://github.com/A7-OMN986-K3/Martech-Magento-GlobalBank`, rama `staging` (por defecto; cambios por pull
+request). Sus workflows (`.github/workflows/checks.yml` y `deploy-staging.yml`), su `.gitignore` y su
+`scripts/deploy.sh` viven en ese repositorio. Si cambia el contrato con la infraestructura (parámetros SSM,
+launch template, rol), actualiza `scripts/deploy.sh` aquí y su copia allá.
 
 ## Deploy desde GitHub Actions (OIDC)
 
@@ -107,7 +110,7 @@ empaqueta el commit, asume el rol y ejecuta `scripts/deploy.sh staging <sha> --s
 S3, lanza la EC2 de deploy, espera y sale con 0 o 1.
 
 La EC2 solo acepta código de `s3://<artifacts-del-ambiente>/source/`; esos paquetes expiran a los 30 días.
-Correr `deploy.sh` sin `--source` (ni `code_repo_url`) falla a propósito si ya hay una release: así nunca se
+Un deploy sin código subido (`--source`) falla a propósito si ya hay una release: así nunca se
 despliega un Magento vacío encima del código del proyecto.
 
 ## Un deploy a la vez

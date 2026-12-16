@@ -92,7 +92,5 @@ resource "aws_secretsmanager_secret_version" "build" {
     composer_public_key  = var.composer_public_key
     composer_private_key = var.composer_private_key
     composer_auth_extra  = jsondecode(var.composer_auth_extra_json)
-    git_username         = var.git_username
-    git_token            = var.git_token
   })
 }

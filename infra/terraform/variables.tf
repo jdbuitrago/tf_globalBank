@@ -338,18 +338,6 @@ variable "install_timezone" {
   default     = "UTC"
 }
 
-variable "code_repo_url" {
-  description = "Repositorio git del código de Magento (repo aparte de esta infraestructura), https. Vacío = composer create-project de Magento (magento.infra.yaml)."
-  type        = string
-  default     = ""
-}
-
-variable "code_repo_ref" {
-  description = "Rama, tag o commit por defecto para el deploy (scripts/deploy.sh puede indicar otro)."
-  type        = string
-  default     = "main"
-}
-
 # Credenciales: se pasan como variables de entorno (TF_VAR_...), nunca en los tfvars.
 variable "composer_public_key" {
   description = "Public key de repo.magento.com (commercemarketplace.adobe.com → Access Keys). TF_VAR_composer_public_key."
@@ -374,19 +362,6 @@ variable "composer_auth_extra_json" {
     condition     = can(jsondecode(var.composer_auth_extra_json))
     error_message = "composer_auth_extra_json debe ser JSON válido, por ejemplo {\"http-basic\": {\"composer.amasty.com\": {\"username\": \"...\", \"password\": \"...\"}}}."
   }
-}
-
-variable "git_username" {
-  description = "Usuario para el token de git (GitHub: x-access-token; GitLab: oauth2; Bitbucket: tu usuario)."
-  type        = string
-  default     = "x-access-token"
-}
-
-variable "git_token" {
-  description = "Token de solo lectura del repositorio. TF_VAR_git_token."
-  type        = string
-  sensitive   = true
-  default     = ""
 }
 
 variable "magento_crypt_key" {

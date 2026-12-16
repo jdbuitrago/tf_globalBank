@@ -1,10 +1,9 @@
 #!/bin/bash
 # Deploy completo de Magento. Corre en la EC2 temporal de deploy (rol "deploy") y se apaga al final.
 #
-#  1. Código: /magento/<env>/deploy_ref =
-#       s3://<artifacts>/source/<sha>.tar.gz → código que subió el CI (scripts/deploy.sh --source; sin tokens de git)
-#       otra cosa → rama/tag/commit de CODE_REPO_URL (si está configurado, con git_token)
-#     Sin ninguno de los dos, solo en la primera instalación: composer create-project de Magento MAGENTO_VERSION.
+#  1. Código: /magento/<env>/deploy_ref = s3://<artifacts>/source/<sha>.tar.gz, el commit que subió GitHub Actions
+#     (scripts/deploy.sh --source; sin tokens de git). Sin código, solo en la primera instalación del ambiente:
+#     composer create-project de Magento MAGENTO_VERSION.
 #  2. Composer: credenciales de repo.magento.com desde el secreto magento-<env>/build (solo en esta EC2).
 #  3. env.php y config.php únicos del ambiente, en EFS.
 #  4. Base de datos: vacía → importa s3://<backups>/import/magento.sql.gz si existe; si no, setup:install.
@@ -57,7 +56,6 @@ chmod 600 "$AUTH_JSON"
 rm -rf "$BUILD"
 install -d -o www-data -g www-data "$BUILD"
 REF=$(param deploy_ref)
-REF=${REF:-main}
 
 if [[ "$REF" == s3://* ]]; then
   # Solo se acepta código del prefijo source/ del bucket de artefactos del propio ambiente
@@ -68,18 +66,6 @@ if [[ "$REF" == s3://* ]]; then
   rm -f /tmp/source.tar.gz
   SRC=$(basename "$REF" .tar.gz)
   SHA=${SRC:0:12}
-elif [ -n "${CODE_REPO_URL:-}" ]; then
-  log "código: $CODE_REPO_URL @ $REF"
-  GIT_AUTH=()
-  if [ -n "$(b git_token)" ]; then
-    BASIC=$(printf '%s:%s' "$(b git_username)" "$(b git_token)" | base64 -w0)
-    GIT_AUTH=(-c "http.extraHeader=Authorization: Basic $BASIC")
-  fi
-  as_www git -C "$BUILD" init -q
-  as_www git -C "$BUILD" "${GIT_AUTH[@]}" fetch -q --depth 1 "$CODE_REPO_URL" "$REF"
-  as_www git -C "$BUILD" checkout -q FETCH_HEAD
-  SHA=$(as_www git -C "$BUILD" rev-parse --short=12 HEAD)
-  rm -rf "$BUILD/.git"
 else
   CUR=$(param current_release)
   [ -z "$CUR" ] || [ "$CUR" = "none" ] ||
@@ -263,20 +249,61 @@ magento setup:static-content:deploy $MAGENTO_LOCALES --jobs 1 -f
 # La versión de exportación más nueva que soporte esta versión de Magento (Varnish 8 usa VCL 4.1)
 VCL_OK=0
 for v in 8 7 6; do
+  # Los intentos con versiones que esta Magento no soporta fallan con "Unsupported varnish version": se silencian
   if magento varnish:vcl:generate --export-version="$v" --backend-host=127.0.0.1 --backend-port=8081 \
-    --access-list="$VPC_CIDR" --output-file=/tmp/magento.vcl; then
+    --access-list="$VPC_CIDR" --output-file=/tmp/magento.vcl 2>/dev/null >/dev/null; then
     log "VCL generado con --export-version=$v"; VCL_OK=1; break
   fi
 done
 [ "$VCL_OK" = "1" ] || { log "ERROR: no se pudo generar el VCL"; exit 1; }
-aws s3 cp /tmp/magento.vcl "s3://$ARTIFACT_BUCKET/vcl/$SHA.vcl" --only-show-errors
+
+# Reglas propias de Varnish versionadas en el repositorio de Magento (varnish/custom.vcl): se insertan antes
+# de la primera subrutina del VCL generado. Varnish concatena las subrutinas con el mismo nombre en orden,
+# así que un `sub vcl_recv { ... }` del archivo corre ANTES que el de Magento (un return() corta ahí).
+# Nunca se pierde en un deploy, y cualquier cambio pasa por git (pull request, historial, rollback).
+CUSTOM_VCL="$BUILD/varnish/custom.vcl"
+if [ -f "$CUSTOM_VCL" ]; then
+  grep -qE '^[[:space:]]*vcl[[:space:]]+4' "$CUSTOM_VCL" &&
+    die "varnish/custom.vcl no debe declarar 'vcl 4.x;' (es un fragmento que se inserta en el VCL de Magento)"
+  awk -v f="$CUSTOM_VCL" '
+    !hecho && /^sub[[:space:]]/ {
+      print "# ===== inicio varnish/custom.vcl (repositorio de Magento) ====="
+      while ((getline linea < f) > 0) print linea
+      print "# ===== fin varnish/custom.vcl ====="
+      print ""
+      hecho = 1
+    }
+    { print }
+    END { if (!hecho) exit 1 }' /tmp/magento.vcl >/tmp/magento.vcl.new ||
+    die "no se encontró dónde insertar varnish/custom.vcl en el VCL generado"
+  mv /tmp/magento.vcl.new /tmp/magento.vcl
+  log "VCL: incluidas las reglas de varnish/custom.vcl"
+fi
+# Solo se publica y se carga en Varnish si cambió respecto al VCL activo. Cambia al actualizar Magento
+# (plantilla del módulo PageCache) o su configuración de Varnish (grace period, excepciones de diseño,
+# access list); en un deploy normal de código es idéntico y Varnish no se toca.
+CUR_VCL=$(param current_vcl)
+VCL_CHANGED=1
+if [ -n "$CUR_VCL" ] && [ "$CUR_VCL" != "none" ] &&
+  aws s3 cp "s3://$ARTIFACT_BUCKET/vcl/$CUR_VCL.vcl" /tmp/current.vcl --only-show-errors 2>/dev/null &&
+  cmp -s /tmp/current.vcl /tmp/magento.vcl; then
+  VCL_CHANGED=0
+  log "VCL sin cambios: Varnish sigue con el de $CUR_VCL"
+else
+  aws s3 cp /tmp/magento.vcl "s3://$ARTIFACT_BUCKET/vcl/$SHA.vcl" --only-show-errors
+  log "VCL nuevo: se cargará en Varnish"
+fi
+rm -f /tmp/current.vcl
 
 # Artefacto: sin media, var, ni env.php/config.php (viven en EFS / disco local)
 log "empaquetando release-$SHA.tar.gz"
 tar -C "$BUILD" -czf "/tmp/release-$SHA.tar.gz" \
   --exclude=./pub/media --exclude=./var --exclude=./app/etc/env.php --exclude=./app/etc/config.php \
   --exclude=./auth.json --exclude=./.git .
-aws s3 cp "/tmp/release-$SHA.tar.gz" "s3://$ARTIFACT_BUCKET/releases/release-$SHA.tar.gz" --only-show-errors
+# metadata vcl: VCL que corresponde a esta release (scripts/rollback.sh lo restaura junto con el código)
+RELEASE_VCL=$([ "$VCL_CHANGED" = "1" ] && echo "$SHA" || echo "$CUR_VCL")
+aws s3 cp "/tmp/release-$SHA.tar.gz" "s3://$ARTIFACT_BUCKET/releases/release-$SHA.tar.gz" \
+  --metadata "vcl=$RELEASE_VCL" --only-show-errors
 
 # ---------- 5. Cambio de release ----------
 run_ssm() { # run_ssm <documento> <sha> <targets...>
@@ -299,6 +326,13 @@ run_ssm() { # run_ssm <documento> <sha> <targets...>
   done
 }
 
+# VCL primero: Varnish lo compila al cargarlo (vcl.load). Si tiene un error (p. ej. en varnish/custom.vcl),
+# el deploy se detiene aquí con Varnish intacto y el código anterior aún activo: nada queda a medias.
+if [ "$VCL_CHANGED" = "1" ]; then
+  run_ssm "$VARNISH_DOC" "$SHA" --targets "Key=tag:Role,Values=varnish" "Key=tag:Environment,Values=$MAGENTO_ENV"
+  put_param current_vcl "$SHA"
+fi
+
 INSTANCES=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG_NAME" \
   --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].InstanceId" --output text 2>/dev/null || true)
 if [ -n "$INSTANCES" ] && [ "$INSTANCES" != "None" ]; then
@@ -309,8 +343,27 @@ else
 fi
 put_param current_release "$SHA"
 
-run_ssm "$VARNISH_DOC" "$SHA" --targets "Key=tag:Role,Values=varnish" "Key=tag:Environment,Values=$MAGENTO_ENV"
-put_param current_vcl "$SHA"
-
 magento cache:flush
 log "release $SHA publicada"
+
+# Retención de releases en S3: se conservan la activa y las 3 más recientes (para rollback); el resto
+# se marca retention=expire y el lifecycle del bucket lo borra a los 7 días. Una release marcada que
+# vuelve a quedar entre las conservadas se desmarca. Un fallo aquí no tumba el deploy.
+retener_releases() {
+  local keep=3 i=0 key current="releases/release-$SHA.tar.gz"
+  local keys
+  keys=$(aws s3api list-objects-v2 --bucket "$ARTIFACT_BUCKET" --prefix releases/ \
+    --query 'reverse(sort_by(Contents, &LastModified))[].Key' --output text | tr '\t' '\n' | grep -v '^None$')
+  while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    if [ "$i" -lt "$keep" ] || [ "$key" = "$current" ]; then
+      aws s3api put-object-tagging --bucket "$ARTIFACT_BUCKET" --key "$key" --tagging 'TagSet=[]'
+    else
+      aws s3api put-object-tagging --bucket "$ARTIFACT_BUCKET" --key "$key" \
+        --tagging 'TagSet=[{Key=retention,Value=expire}]'
+      log "release retirada (se borra en 7 días): ${key#releases/}"
+    fi
+    i=$((i + 1))
+  done <<<"$keys"
+}
+retener_releases || log "aviso: no se pudo aplicar la retención de releases"

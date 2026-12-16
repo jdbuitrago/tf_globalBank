@@ -1,20 +1,18 @@
 #!/bin/bash
-# Lanza un deploy de Magento y espera el resultado. Independiente de Terraform: se puede copiar al
-# repositorio de código de Magento y correr desde su CI.
+# Lanza un deploy de Magento y espera el resultado. Lo usa GitHub Actions en el repositorio de Magento
+# (copia en su scripts/deploy.sh); no depende de Terraform.
 #
-# La EC2 temporal de deploy (launch template magento-<env>-deploy) baja el código del repositorio de
-# Magento en <ref>, construye la release, actualiza la base, cambia la release en todo el ASG y en
-# Varnish, y se apaga sola.
+# Sube el código del commit (tarball de `git archive`) a s3://<artifacts>/source/<sha>.tar.gz y lanza la EC2
+# temporal de deploy (launch template magento-<env>-deploy), que construye la release desde ahí, actualiza la
+# base, cambia la release en todo el ASG y en Varnish, y se apaga sola.
 #
-# Uso:    deploy.sh <staging|production> [rama|tag|commit] [--no-wait] [--source <codigo.tar.gz>]
-#   --source: sube ese tarball (p. ej. `git archive` del commit) a s3://<artifacts>/source/<ref>.tar.gz y la
-#             EC2 de deploy construye desde ahí. Es lo que usa GitHub Actions: no hace falta token de git.
-#             Con --source, <ref> es obligatorio (el SHA del commit).
+# Uso:    deploy.sh <staging|production> <sha> --source <codigo.tar.gz> [--no-wait]
+#         deploy.sh <staging|production> [--no-wait]   repite el último deploy (mismo código ya subido)
 # Región: AWS_REGION (por defecto us-east-1)
 # Permisos: política magento-<env>-deployer (Terraform la crea; ver deployer_role_names)
 # Sale con código 0 si el deploy terminó bien, 1 si falló o se pasó del tiempo.
 set -euo pipefail
-ENV=${1:?uso: deploy.sh <staging|production> [ref] [--no-wait] [--source <codigo.tar.gz>]}
+ENV=${1:?uso: deploy.sh <staging|production> <sha> --source <codigo.tar.gz> [--no-wait]}
 shift
 REF=""
 WAIT=1
@@ -33,6 +31,9 @@ TIMEOUT_MIN=${DEPLOY_TIMEOUT_MIN:-60}
 
 aws_() { aws --region "$REGION" "$@"; }
 
+if [ -n "$REF" ] && [ -z "$SOURCE" ]; then
+  echo "Con <sha> hace falta --source <codigo.tar.gz> (el deploy solo toma código subido a S3)"; exit 1
+fi
 if [ -n "$SOURCE" ]; then
   [ -f "$SOURCE" ] || { echo "No existe $SOURCE"; exit 1; }
   [[ "$REF" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Con --source, ref debe ser el SHA del commit"; exit 1; }
@@ -40,9 +41,6 @@ if [ -n "$SOURCE" ]; then
   REF="s3://$BUCKET/source/$REF.tar.gz"
   echo "==> Subiendo código a $REF"
   aws_ s3 cp "$SOURCE" "$REF" --only-show-errors
-fi
-
-if [ -n "$REF" ]; then
   aws_ ssm put-parameter --name "$P/deploy_ref" --value "$REF" --type String --overwrite >/dev/null
 fi
 echo "==> $ENV ref: $(aws_ ssm get-parameter --name "$P/deploy_ref" --query Parameter.Value --output text)"

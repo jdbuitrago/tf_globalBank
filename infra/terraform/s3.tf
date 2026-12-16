@@ -51,17 +51,33 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
 resource "aws_s3_bucket_lifecycle_configuration" "artifacts" {
   bucket = aws_s3_bucket.artifacts.id
 
+  # Releases: sin expiración por edad. El deploy conserva la activa y las 3 más recientes, y marca el
+  # resto con retention=expire; solo esas se borran (así la activa nunca desaparece aunque pase mucho
+  # tiempo sin deploy).
   rule {
-    id     = "releases-90-dias"
+    id     = "releases-retiradas"
+    status = "Enabled"
+    filter {
+      and {
+        prefix = "releases/"
+        tags   = { retention = "expire" }
+      }
+    }
+    expiration {
+      days = 7
+    }
+  }
+  rule {
+    id     = "releases-versiones-viejas"
     status = "Enabled"
     filter {
       prefix = "releases/"
     }
-    expiration {
-      days = 90
-    }
     noncurrent_version_expiration {
       noncurrent_days = 7
+    }
+    expiration {
+      expired_object_delete_marker = true
     }
   }
   rule {
