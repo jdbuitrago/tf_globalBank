@@ -1,0 +1,129 @@
+#!/bin/bash
+# Instalación base de Varnish. El VCL definitivo lo genera Magento
+# (bin/magento varnish:vcl:generate) y lo publica el deploy en /etc/varnish/default.vcl.
+set -euxo pipefail
+
+apt-get update -y
+apt-get install -y curl gnupg
+curl -s https://packagecloud.io/install/repositories/varnishcache/${package_repo}/script.deb.sh | bash
+apt-get install -y varnish haproxy
+
+# HAProxy local hace dos cosas, porque Varnish Cache no maneja TLS:
+#  1. Entrada: termina el HTTPS del ALB público en :443 y pasa a Varnish en 127.0.0.1:6081.
+#     El ALB no valida el certificado del target, así que basta uno autofirmado.
+#  2. Salida: Varnish llama a 127.0.0.1:8081 y HAProxy va por HTTPS al ALB interno.
+#     Además vuelve a resolver el DNS del ALB (sus IPs cambian; Varnish lo resolvería una sola vez).
+mkdir -p /etc/haproxy/certs
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=varnish.internal" \
+  -keyout /tmp/varnish.key -out /tmp/varnish.crt
+cat /tmp/varnish.crt /tmp/varnish.key > /etc/haproxy/certs/varnish.pem
+chmod 600 /etc/haproxy/certs/varnish.pem
+rm -f /tmp/varnish.key /tmp/varnish.crt
+
+cat > /etc/haproxy/haproxy.cfg <<'CFG'
+global
+  log /dev/log local0
+  maxconn 20000
+
+defaults
+  mode http
+  log global
+  option httplog
+  timeout connect 5s
+  timeout client  600s
+  timeout server  600s
+
+resolvers vpc
+  parse-resolv-conf
+  hold valid 10s
+
+# 1. ALB público → Varnish
+frontend desde_alb
+  bind :443 ssl crt /etc/haproxy/certs/varnish.pem
+  default_backend varnish
+
+backend varnish
+  server varnish 127.0.0.1:6081
+
+# 2. Varnish → ALB interno (HTTPS). SNI = Host de la petición, para que el ALB elija el certificado correcto.
+frontend hacia_alb_interno
+  bind 127.0.0.1:8081
+  default_backend alb_interno
+
+backend alb_interno
+  balance roundrobin
+  server-template alb 8 ${backend_host}:${backend_port} resolvers vpc init-addr none check ssl verify none sni req.hdr(host)
+CFG
+systemctl enable --now haproxy
+systemctl restart haproxy
+
+# VCL provisional: pasa todo al ALB interno (vía HAProxy) hasta que el deploy publique el VCL de Magento.
+# El VCL de Magento debe generarse con backend 127.0.0.1:8081 (ver README).
+cat > /etc/varnish/default.vcl <<'VCL'
+vcl 4.1;
+backend default {
+  .host = "127.0.0.1";
+  .port = "8081";
+  .first_byte_timeout = 600s;
+  .probe = {
+    .url = "/health_check.php";
+    .timeout = 2s;
+    .interval = 5s;
+    .window = 10;
+    .threshold = 5;
+  }
+}
+VCL
+
+mkdir -p /etc/systemd/system/varnish.service.d
+cat > /etc/systemd/system/varnish.service.d/override.conf <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/varnishd -F -a :6081 -T localhost:6082 -f /etc/varnish/default.vcl -S /etc/varnish/secret -s malloc,${cache_size} -p http_resp_hdr_len=65536 -p http_resp_size=98304 -p workspace_backend=262144
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now varnish
+systemctl restart varnish
+
+# ---------- Integración con el deploy ----------
+# AWS CLI v2 para leer el VCL de S3 y los parámetros SSM
+apt-get install -y unzip jq
+ARCH=$(uname -m)
+curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$${ARCH}.zip" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp && /tmp/aws/install --update && rm -rf /tmp/aws /tmp/awscliv2.zip
+
+cat > /etc/magento-varnish.env <<ENV
+AWS_REGION=${region}
+SSM_PREFIX=${ssm_prefix}
+ARTIFACT_BUCKET=${artifact_bucket}
+ENV
+
+# Aplica el VCL de una release (lo llama el documento SSM magento-<env>-varnish-vcl en cada deploy).
+# Carga en caliente con varnishadm (sin reiniciar ni perder la caché); si falla, queda el VCL anterior.
+cat > /usr/local/bin/varnish-apply-vcl <<'SCRIPT'
+#!/bin/bash
+set -euo pipefail
+. /etc/magento-varnish.env
+export AWS_DEFAULT_REGION="$AWS_REGION"
+SHA=$${1:?uso: varnish-apply-vcl <sha>}
+[[ "$SHA" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "sha inválido"; exit 1; }
+FILE="/etc/varnish/magento-$SHA.vcl"
+aws s3 cp "s3://$ARTIFACT_BUCKET/vcl/$SHA.vcl" "$FILE" --only-show-errors
+NAME="m_$(echo "$SHA" | tr -c 'a-zA-Z0-9_\n' '_')_$(date +%s)"
+varnishadm -S /etc/varnish/secret -T localhost:6082 vcl.load "$NAME" "$FILE"
+varnishadm -S /etc/varnish/secret -T localhost:6082 vcl.use "$NAME"
+cp "$FILE" /etc/varnish/default.vcl          # el próximo reinicio arranca con este VCL
+# Descarta VCLs viejos sin uso (conserva los 2 más recientes)
+varnishadm -S /etc/varnish/secret -T localhost:6082 vcl.list | awk '$1=="available" && $NF ~ /^m_/ {print $NF}' |
+  head -n -2 | xargs -r -n1 varnishadm -S /etc/varnish/secret -T localhost:6082 vcl.discard
+ls -1t /etc/varnish/magento-*.vcl | tail -n +4 | xargs -r rm -f
+echo "VCL $SHA activo"
+SCRIPT
+chmod 755 /usr/local/bin/varnish-apply-vcl
+
+# Si ya hubo un deploy (instancia reemplazada), aplica el VCL vigente
+CURRENT_VCL=$(aws ssm get-parameter --region ${region} --name "${ssm_prefix}/current_vcl" --query Parameter.Value --output text 2>/dev/null || true)
+if [ -n "$CURRENT_VCL" ] && [ "$CURRENT_VCL" != "none" ]; then
+  /usr/local/bin/varnish-apply-vcl "$CURRENT_VCL" || echo "aviso: no se pudo aplicar el VCL $CURRENT_VCL"
+fi

@@ -1,0 +1,8 @@
+# Mantiene al día las acciones de GitHub de los workflows (PR semanal). Las dependencias de Composer
+# no: Magento y sus extensiones se actualizan de forma planificada, probando en staging.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

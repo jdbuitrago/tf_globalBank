@@ -1,0 +1,316 @@
+#!/bin/bash
+# Deploy completo de Magento. Corre en la EC2 temporal de deploy (rol "deploy") y se apaga al final.
+#
+#  1. Código: /magento/<env>/deploy_ref =
+#       s3://<artifacts>/source/<sha>.tar.gz → código que subió el CI (scripts/deploy.sh --source; sin tokens de git)
+#       otra cosa → rama/tag/commit de CODE_REPO_URL (si está configurado, con git_token)
+#     Sin ninguno de los dos, solo en la primera instalación: composer create-project de Magento MAGENTO_VERSION.
+#  2. Composer: credenciales de repo.magento.com desde el secreto magento-<env>/build (solo en esta EC2).
+#  3. env.php y config.php únicos del ambiente, en EFS.
+#  4. Base de datos: vacía → importa s3://<backups>/import/magento.sql.gz si existe; si no, setup:install.
+#     Luego setup:upgrade si hace falta. Tras una importación, rota la llave de cifrado una vez.
+#  5. Build (di:compile, static content), VCL de Varnish, artefacto en S3.
+#  6. Cambia la release en todo el ASG web y en Varnish por SSM; reanuda el cron; se apaga.
+set -euo pipefail
+exec > >(tee -a /var/log/magento-deploy.log) 2>&1
+# shellcheck disable=SC1091
+. /usr/local/lib/magento/common.sh
+
+BUILD=/var/www/build
+AUTH_JSON=/var/www/.composer/auth.json
+DBCNF=/root/.magento-db.cnf
+CRON_PAUSED_BY_US=0
+
+finish() {
+  local rc=$?
+  rm -f "$AUTH_JSON" "$DBCNF"
+  if [ "$CRON_PAUSED_BY_US" = "1" ]; then put_param cron_paused 0 || true; fi
+  if [ "$rc" = "0" ]; then log "DEPLOY OK"; else log "DEPLOY FALLÓ (código $rc)"; fi
+  put_param last_deploy_status "$([ "$rc" = 0 ] && echo ok || echo error) $(date -u +%FT%TZ) ${SHA:-}" || true
+  sleep 15   # deja que el agente de CloudWatch envíe el log
+  [ "$(param keep_deploy_instance)" = "1" ] || shutdown -h now
+}
+trap finish EXIT
+
+magento() { as_www php "$BUILD/bin/magento" "$@"; }
+die() { log "ERROR: $*"; exit 1; }
+
+# ---------- Secretos ----------
+APP_SECRET=$(aws secretsmanager get-secret-value --secret-id "$APP_SECRET_ARN" --query SecretString --output text)
+BUILD_SECRET=$(aws secretsmanager get-secret-value --secret-id "$BUILD_SECRET_ARN" --query SecretString --output text)
+s() { jq -r --arg k "$1" '.[$k] // ""' <<<"$APP_SECRET"; }
+b() { jq -r --arg k "$1" '.[$k] // ""' <<<"$BUILD_SECRET"; }
+
+[ -n "$(b composer_public_key)" ] && [ -n "$(b composer_private_key)" ] ||
+  { log "ERROR: faltan las llaves de repo.magento.com en el secreto magento-$MAGENTO_ENV/build"; exit 1; }
+
+# Credenciales de Composer: solo en esta EC2 temporal, 600, se borran al terminar
+install -d -o www-data -g www-data -m 700 /var/www/.composer
+# repo.magento.com + repositorios de terceros (composer_auth_extra), combinados
+jq -n --arg u "$(b composer_public_key)" --arg p "$(b composer_private_key)" \
+  --argjson extra "$(jq -c '.composer_auth_extra // {}' <<<"$BUILD_SECRET")" \
+  '$extra * {"http-basic": {"repo.magento.com": {"username": $u, "password": $p}}}' >"$AUTH_JSON"
+chown www-data:www-data "$AUTH_JSON"
+chmod 600 "$AUTH_JSON"
+
+# ---------- 1. Código ----------
+rm -rf "$BUILD"
+install -d -o www-data -g www-data "$BUILD"
+REF=$(param deploy_ref)
+REF=${REF:-main}
+
+if [[ "$REF" == s3://* ]]; then
+  # Solo se acepta código del prefijo source/ del bucket de artefactos del propio ambiente
+  [[ "$REF" == "s3://$ARTIFACT_BUCKET/source/"*.tar.gz ]] || die "deploy_ref fuera de s3://$ARTIFACT_BUCKET/source/: $REF"
+  log "código: $REF"
+  aws s3 cp "$REF" /tmp/source.tar.gz --only-show-errors
+  as_www tar -xzf /tmp/source.tar.gz -C "$BUILD"
+  rm -f /tmp/source.tar.gz
+  SRC=$(basename "$REF" .tar.gz)
+  SHA=${SRC:0:12}
+elif [ -n "${CODE_REPO_URL:-}" ]; then
+  log "código: $CODE_REPO_URL @ $REF"
+  GIT_AUTH=()
+  if [ -n "$(b git_token)" ]; then
+    BASIC=$(printf '%s:%s' "$(b git_username)" "$(b git_token)" | base64 -w0)
+    GIT_AUTH=(-c "http.extraHeader=Authorization: Basic $BASIC")
+  fi
+  as_www git -C "$BUILD" init -q
+  as_www git -C "$BUILD" "${GIT_AUTH[@]}" fetch -q --depth 1 "$CODE_REPO_URL" "$REF"
+  as_www git -C "$BUILD" checkout -q FETCH_HEAD
+  SHA=$(as_www git -C "$BUILD" rev-parse --short=12 HEAD)
+  rm -rf "$BUILD/.git"
+else
+  CUR=$(param current_release)
+  [ -z "$CUR" ] || [ "$CUR" = "none" ] ||
+    die "sin código fuente (deploy_ref=$REF) y ya hay una release ($CUR): lanza el deploy con scripts/deploy.sh --source"
+  log "código: sin repositorio → composer create-project magento/project-${MAGENTO_EDITION}-edition=${MAGENTO_VERSION}"
+  as_www composer create-project --no-interaction --no-install \
+    --repository-url=https://repo.magento.com/ \
+    "magento/project-${MAGENTO_EDITION}-edition=${MAGENTO_VERSION}" "$BUILD"
+  SHA="m${MAGENTO_VERSION//./}-$(date -u +%Y%m%d%H%M%S)"
+fi
+log "release: $SHA"
+
+cd "$BUILD"
+as_www composer install --no-dev --prefer-dist --optimize-autoloader --no-interaction --no-progress
+
+# Parches del repositorio en m2-hotfixes/*.patch (mismo esquema que Adobe Commerce Cloud): en orden
+# alfabético, sobre vendor/ ya instalado y antes de compilar. Si un parche no aplica, el deploy se
+# detiene (nunca se publica una release a medio parchar). Si ya está incluido en la versión, se omite.
+if compgen -G "$BUILD/m2-hotfixes/*.patch" >/dev/null; then
+  for p in "$BUILD"/m2-hotfixes/*.patch; do
+    n=$(basename "$p")
+    if as_www git apply --check "$p" 2>/dev/null; then
+      as_www git apply "$p"
+      log "parche aplicado: $n"
+    elif as_www git apply --check --reverse "$p" 2>/dev/null; then
+      log "parche ya incluido en esta versión, se omite: $n"
+    else
+      as_www git apply --check "$p" || true
+      die "el parche $n no aplica sobre esta versión: corrígelo o quítalo de m2-hotfixes/"
+    fi
+  done
+fi
+
+# ---------- 2. env.php y config.php únicos (EFS) ----------
+# config.php: el de EFS manda. Si aún no existe, se siembra con el del repositorio (o se genera).
+# Los módulos los decide el repositorio: si su config.php trae 'modules', reemplaza esa sección en el
+# de EFS (el resto: scopes, temas, system, lo conserva EFS). Si cambió, se fuerza setup:upgrade.
+MODULES_CHANGED=0
+if [ ! -f "$EFS_ETC/config.php" ] && [ -f "$BUILD/app/etc/config.php" ] && [ ! -L "$BUILD/app/etc/config.php" ]; then
+  install -o www-data -g www-data -m 660 "$BUILD/app/etc/config.php" "$EFS_ETC/config.php"
+  MODULES_CHANGED=1
+elif [ -f "$EFS_ETC/config.php" ] && [ -f "$BUILD/app/etc/config.php" ] && [ ! -L "$BUILD/app/etc/config.php" ]; then
+  if as_www php -r '
+    [$efsFile, $repoFile] = [$argv[1], $argv[2]];
+    $efs = include $efsFile; $repo = include $repoFile;
+    if (empty($repo["modules"]) || ($efs["modules"] ?? null) === $repo["modules"]) { exit(1); }
+    $efs["modules"] = $repo["modules"];
+    $tmp = $efsFile . ".tmp." . getmypid();
+    file_put_contents($tmp, "<?php\nreturn " . var_export($efs, true) . ";\n");
+    rename($tmp, $efsFile);
+  ' "$EFS_ETC/config.php" "$BUILD/app/etc/config.php"; then
+    log "config.php: módulos actualizados desde el repositorio"
+    MODULES_CHANGED=1
+  fi
+fi
+export VPC_CIDR
+VPC_CIDR=$(vpc_cidr)
+grep -q '^VPC_CIDR=' /etc/magento.env || echo "VPC_CIDR=$VPC_CIDR" >>/etc/magento.env
+echo "$APP_SECRET" | /usr/local/bin/magento-render-env
+link_shared "$BUILD"
+if [ ! -f "$EFS_ETC/config.php" ]; then
+  log "config.php no existe: se generan los módulos"
+  magento module:enable --all
+fi
+
+# ---------- 3. Base de datos ----------
+cat >"$DBCNF" <<EOF
+[client]
+host=$(s db_host)
+user=$(s db_admin_user)
+password=$(s db_admin_password)
+ssl-ca=/etc/ssl/certs/rds-global-bundle.pem
+ssl-mode=VERIFY_IDENTITY
+EOF
+chmod 600 "$DBCNF"
+DBNAME=$(s db_name)
+# Usuario de la aplicación con permisos explícitos sobre la base. En Aurora MySQL 3 los permisos
+# del maestro vienen por el rol rds_superuser_role y la validación de Magento no los reconoce.
+# Idempotente: en cada deploy reaplica contraseña (del secreto) y permisos.
+APP_USER=$(s db_user)
+APP_PASS=$(s db_password)
+mysql --defaults-extra-file="$DBCNF" <<SQL
+CREATE USER IF NOT EXISTS '$APP_USER'@'%' IDENTIFIED BY '$APP_PASS' REQUIRE SSL;
+ALTER USER '$APP_USER'@'%' IDENTIFIED BY '$APP_PASS' REQUIRE SSL;
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES, CREATE TEMPORARY TABLES,
+  LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, TRIGGER
+  ON \`$DBNAME\`.* TO '$APP_USER'@'%';
+SQL
+log "usuario de base $APP_USER listo"
+
+TABLES=$(mysql --defaults-extra-file="$DBCNF" -N -e \
+  "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$DBNAME'")
+
+put_param cron_paused 1
+CRON_PAUSED_BY_US=1
+log "cron pausado; esperando 60 s a que terminen los trabajos en curso"
+sleep 60
+
+IMPORTED=0
+if [ "$TABLES" = "0" ]; then
+  if aws s3api head-object --bucket "$BACKUP_BUCKET" --key import/magento.sql.gz >/dev/null 2>&1; then
+    log "base vacía: importando s3://$BACKUP_BUCKET/import/magento.sql.gz"
+    aws s3 cp "s3://$BACKUP_BUCKET/import/magento.sql.gz" - | gunzip |
+      mysql --defaults-extra-file="$DBCNF" --max_allowed_packet=256M "$DBNAME"
+    IMPORTED=1
+  else
+    log "base vacía y sin dump: instalación nueva de Magento"
+    # Con un env.php completo (install.date, system) Magento se cree instalado y falla con
+    # "The default website isn't defined". setup:install lo crea de cero (a través del symlink, en EFS)
+    # y justo después magento-render-env reaplica las claves de la infraestructura.
+    rm -f "$EFS_ETC/env.php"
+    magento setup:install --no-interaction \
+      --base-url="$BASE_URL" --base-url-secure="$BASE_URL" --use-secure=1 --use-secure-admin=1 --use-rewrites=1 \
+      --backend-frontname="$ADMIN_FRONTNAME" \
+      --db-host="$(s db_host)" --db-name="$DBNAME" --db-user="$(s db_user)" --db-password="$(s db_password)" \
+      --db-ssl-ca=/etc/ssl/certs/rds-global-bundle.pem --db-ssl-verify \
+      --admin-user="$(s admin_user)" --admin-password="$(s admin_password)" --admin-email="$(s admin_email)" \
+      --admin-firstname=Admin --admin-lastname=Magento \
+      --language="$INSTALL_LANGUAGE" --currency="$INSTALL_CURRENCY" --timezone="$INSTALL_TIMEZONE" \
+      --search-engine=opensearch --opensearch-host="https://$(s opensearch_host)" --opensearch-port=443 \
+      --opensearch-enable-auth=1 --opensearch-username="$(s opensearch_user)" \
+      --opensearch-password="$(s opensearch_password)" --opensearch-index-prefix="magento_$MAGENTO_ENV" \
+      --session-save=redis --session-save-redis-host="tls://$(s session_host)" --session-save-redis-port=6379 \
+      --session-save-redis-password="$(s session_password)" --session-save-redis-db=0 \
+      --cache-backend=redis --cache-backend-redis-server=127.0.0.1 --cache-backend-redis-port=6380 \
+      --cache-backend-redis-password="$(s cache_password)" --cache-backend-redis-db=0 \
+      --page-cache=redis --page-cache-redis-server=127.0.0.1 --page-cache-redis-port=6380 \
+      --page-cache-redis-password="$(s cache_password)" --page-cache-redis-db=1 \
+      --lock-provider=db --cleanup-database
+  fi
+  # Reaplica las claves que administra la infraestructura (conserva la llave de cifrado)
+  echo "$APP_SECRET" | /usr/local/bin/magento-render-env
+
+  if [ "$IMPORTED" = "0" ]; then
+    # El instalador de 2.4.9 puede terminar sin crear el usuario admin: se verifica y se crea si falta
+    ADMIN_USER=$(s admin_user)
+    ADMINS=$(mysql --defaults-extra-file="$DBCNF" -N "$DBNAME" -e \
+      "SELECT COUNT(*) FROM admin_user WHERE username='$ADMIN_USER'")
+    if [ "$ADMINS" = "0" ]; then
+      log "creando el usuario admin $ADMIN_USER (el instalador no lo creó)"
+      magento admin:user:create --admin-user="$ADMIN_USER" --admin-password="$(s admin_password)" \
+        --admin-email="$(s admin_email)" --admin-firstname=Admin --admin-lastname=Magento
+    fi
+  fi
+fi
+
+
+if [ "$IMPORTED" = "1" ] || [ "$MODULES_CHANGED" = "1" ] || ! magento setup:db:status >/dev/null 2>&1; then
+  log "setup:upgrade"
+  magento setup:upgrade --no-interaction
+fi
+
+# Tras importar la base del ambiente anterior: llave de cifrado nueva (una sola vez por ambiente)
+if [ "$IMPORTED" = "1" ] && [ ! -f "$EFS_ROOT/shared/.crypt_key_rotated" ]; then
+  if grep -q '^encryption:key:change' <<<"$(magento list --raw 2>/dev/null)"; then
+    log "rotando la llave de cifrado (la base viene del ambiente anterior)"
+    magento encryption:key:change --no-interaction
+    as_www touch "$EFS_ROOT/shared/.crypt_key_rotated"
+  else
+    log "AVISO: esta versión no trae encryption:key:change; rota la llave desde el admin"
+  fi
+fi
+
+# URLs sin /index.php/ (también en bases importadas o instaladas antes de este ajuste); después de
+# setup:upgrade para que no falle con una base importada pendiente de actualizar
+magento config:set web/seo/use_rewrites 1 >/dev/null
+
+# config.php con scopes y temas: el build ya no necesita base de datos
+magento app:config:dump scopes themes >/dev/null
+
+# ---------- 4. Build ----------
+log "build: di:compile y static content ($MAGENTO_LOCALES)"
+magento setup:di:compile
+as_www composer dump-autoload --no-dev --optimize --classmap-authoritative
+# shellcheck disable=SC2086
+# --jobs 1: con varios jobs Magento hace fork y los hijos cierran la conexión MySQL por TLS heredada
+# del padre ("SSL operation failed ... Broken pipe"), lo que aborta el deploy. En serie tarda ~1-2 min más.
+magento setup:static-content:deploy $MAGENTO_LOCALES --jobs 1 -f
+
+# VCL de Varnish generado por Magento (backend = HAProxy local de cada Varnish)
+# La versión de exportación más nueva que soporte esta versión de Magento (Varnish 8 usa VCL 4.1)
+VCL_OK=0
+for v in 8 7 6; do
+  if magento varnish:vcl:generate --export-version="$v" --backend-host=127.0.0.1 --backend-port=8081 \
+    --access-list="$VPC_CIDR" --output-file=/tmp/magento.vcl; then
+    log "VCL generado con --export-version=$v"; VCL_OK=1; break
+  fi
+done
+[ "$VCL_OK" = "1" ] || { log "ERROR: no se pudo generar el VCL"; exit 1; }
+aws s3 cp /tmp/magento.vcl "s3://$ARTIFACT_BUCKET/vcl/$SHA.vcl" --only-show-errors
+
+# Artefacto: sin media, var, ni env.php/config.php (viven en EFS / disco local)
+log "empaquetando release-$SHA.tar.gz"
+tar -C "$BUILD" -czf "/tmp/release-$SHA.tar.gz" \
+  --exclude=./pub/media --exclude=./var --exclude=./app/etc/env.php --exclude=./app/etc/config.php \
+  --exclude=./auth.json --exclude=./.git .
+aws s3 cp "/tmp/release-$SHA.tar.gz" "s3://$ARTIFACT_BUCKET/releases/release-$SHA.tar.gz" --only-show-errors
+
+# ---------- 5. Cambio de release ----------
+run_ssm() { # run_ssm <documento> <sha> <targets...>
+  local doc=$1 sha=$2; shift 2
+  local cmd
+  cmd=$(aws ssm send-command --document-name "$doc" --parameters "sha=$sha" "$@" \
+    --max-concurrency 50% --max-errors 0 --timeout-seconds 900 --query Command.CommandId --output text)
+  log "SSM $doc: comando $cmd"
+  while true; do
+    local st
+    st=$(aws ssm list-commands --command-id "$cmd" --query 'Commands[0].Status' --output text)
+    case "$st" in
+      Success) return 0 ;;
+      Pending | InProgress | Delayed) sleep 5 ;;
+      *) log "ERROR: $doc terminó en $st"
+         aws ssm list-command-invocations --command-id "$cmd" --details \
+           --query 'CommandInvocations[].{i:InstanceId,s:Status,o:CommandPlugins[0].Output}' --output text || true
+         return 1 ;;
+    esac
+  done
+}
+
+INSTANCES=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG_NAME" \
+  --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].InstanceId" --output text 2>/dev/null || true)
+if [ -n "$INSTANCES" ] && [ "$INSTANCES" != "None" ]; then
+  # shellcheck disable=SC2086
+  run_ssm "$SWITCH_DOC" "$SHA" --instance-ids $INSTANCES
+else
+  log "el ASG no tiene instancias en servicio: arrancarán con esta release"
+fi
+put_param current_release "$SHA"
+
+run_ssm "$VARNISH_DOC" "$SHA" --targets "Key=tag:Role,Values=varnish" "Key=tag:Environment,Values=$MAGENTO_ENV"
+put_param current_vcl "$SHA"
+
+magento cache:flush
+log "release $SHA publicada"

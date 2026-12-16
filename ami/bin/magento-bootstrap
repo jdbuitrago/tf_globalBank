@@ -1,0 +1,64 @@
+#!/bin/bash
+# Arranque de una instancia Magento (lo llama el user-data en cada arranque).
+#   web    → monta EFS, prepara nginx/PHP, instala la release activa, cron y lifecycle hook.
+#   deploy → monta EFS y corre magento-deploy (build + base de datos + cambio de release); luego se apaga.
+set -euo pipefail
+exec > >(tee -a /var/log/magento-bootstrap.log) 2>&1
+# shellcheck disable=SC1091
+. /usr/local/lib/magento/common.sh
+
+log "bootstrap: rol=$MAGENTO_ROLE ambiente=$MAGENTO_ENV"
+configure_cloudwatch || log "aviso: CloudWatch Agent no se pudo configurar"
+mount_efs
+
+configure_php_fpm() {
+  # ~110 MB por proceso; se reserva 1 GB para el sistema, nginx y el agente
+  local ram children
+  ram=$(free -m | awk '/^Mem:/ {print $2}')
+  children=$(((ram - 1024) / 110))
+  [ "$children" -lt 4 ] && children=4
+  sed -i "s/^pm.max_children = .*/pm.max_children = $children/" "/etc/php/${PHP_VERSION}/fpm/pool.d/www.conf"
+  log "php-fpm: pm.max_children=$children (RAM ${ram} MB)"
+}
+
+configure_nginx() {
+  if [ ! -f /etc/nginx/ssl/self.crt ]; then
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$(hostname)" \
+      -keyout /etc/nginx/ssl/self.key -out /etc/nginx/ssl/self.crt 2>/dev/null
+    chmod 600 /etc/nginx/ssl/self.key
+  fi
+  echo "set_real_ip_from $(vpc_cidr);" >/etc/nginx/magento/realip.conf
+}
+
+install_cron() {
+  cat >/etc/cron.d/magento <<'EOF'
+# Cron de Magento: cada nodo lo corre; Magento bloquea cada grupo en la base de datos (lock.provider = db)
+* * * * * www-data /usr/local/bin/magento-cron
+EOF
+  chmod 644 /etc/cron.d/magento
+}
+
+case "$MAGENTO_ROLE" in
+  web)
+    configure_php_fpm
+    configure_nginx
+    systemctl restart "$FPM_SERVICE"
+    systemctl restart nginx
+    SHA=$(param current_release)
+    if [ -n "$SHA" ] && [ "$SHA" != "none" ]; then
+      /usr/local/bin/magento-switch-release "$SHA"
+    else
+      log "sin release todavía: queda el placeholder (health check 200, sitio 503)"
+    fi
+    install_cron
+    systemctl enable --now magento-lifecycle-watch
+    log "bootstrap web listo"
+    ;;
+  deploy)
+    systemctl disable --now nginx "$FPM_SERVICE" cron || true
+    exec /usr/local/bin/magento-deploy
+    ;;
+  *)
+    log "ERROR: rol desconocido $MAGENTO_ROLE"; exit 1
+    ;;
+esac

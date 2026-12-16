@@ -1,0 +1,13 @@
+[Unit]
+Description=Magento: espera a que termine el cron antes de que el ASG apague la instancia
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/magento-lifecycle-watch
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

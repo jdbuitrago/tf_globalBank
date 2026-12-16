@@ -1,0 +1,195 @@
+#!/usr/bin/env php
+<?php
+/**
+ * Genera o actualiza el env.php único del ambiente, en EFS (/mnt/efs/shared/app/etc/env.php).
+ * Solo lo corre la EC2 de deploy (un único escritor). Las instancias web lo leen por symlink.
+ *
+ * - Toma las credenciales del secreto magento-<env>/app (JSON por stdin) y los datos del ambiente de /etc/magento.env.
+ * - Sobrescribe solo las claves que administra la infraestructura (db, cache, session, queue, varnish,
+ *   opensearch, URLs, admin). Conserva lo que Magento escribe: crypt.key (incluida la rotación),
+ *   install.date, cache_types y cualquier otra clave.
+ *
+ * Uso: aws secretsmanager get-secret-value ... | magento-render-env
+ */
+
+$envFile = getenv('MAGENTO_ENV_PHP') ?: '/mnt/efs/shared/app/etc/env.php';
+$cfgFile = getenv('MAGENTO_ENV_FILE') ?: '/etc/magento.env';
+$secret  = json_decode(stream_get_contents(STDIN), true);
+if (!is_array($secret)) {
+    fwrite(STDERR, "ERROR: el secreto no es JSON válido\n");
+    exit(1);
+}
+
+$e = [];
+foreach (file($cfgFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $line) {
+    if (preg_match('/^([A-Z0-9_]+)=(.*)$/', $line, $m)) {
+        $e[$m[1]] = trim($m[2], "\"'");
+    }
+}
+foreach (['MAGENTO_ENV', 'BASE_URL', 'ADMIN_FRONTNAME', 'VPC_CIDR'] as $k) {
+    if (empty($e[$k]) && getenv($k) !== false) {
+        $e[$k] = getenv($k);
+    }
+    if (empty($e[$k])) {
+        fwrite(STDERR, "ERROR: falta $k\n");
+        exit(1);
+    }
+}
+
+$current = is_file($envFile) ? include $envFile : [];
+if (!is_array($current)) {
+    $current = [];
+}
+
+// Llave de cifrado: la de env.php manda (Magento la rota ahí). Si no existe: la del secreto (llave del
+// ambiente anterior, para importar su base) o una nueva aleatoria.
+$cryptKey = $current['crypt']['key'] ?? '';
+if ($cryptKey === '') {
+    $cryptKey = $secret['crypt_key'] ?? '';
+}
+if ($cryptKey === '') {
+    $cryptKey = 'base64' . base64_encode(random_bytes(32));
+}
+
+$sslCa = defined('Pdo\Mysql::ATTR_SSL_CA') ? constant('Pdo\Mysql::ATTR_SSL_CA') : PDO::MYSQL_ATTR_SSL_CA;
+$sslVerify = defined('Pdo\Mysql::ATTR_SSL_VERIFY_SERVER_CERT')
+    ? constant('Pdo\Mysql::ATTR_SSL_VERIFY_SERVER_CERT') : PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT;
+
+$baseUrl = rtrim($e['BASE_URL'], '/') . '/';
+$host    = parse_url($baseUrl, PHP_URL_HOST);
+
+// Caché (Magento 2.4.9: adaptador Symfony + Predis/phpredis, sin soporte de TLS). Se conecta al túnel
+// TLS local (stunnel, 127.0.0.1:6380 → ElastiCache:6379 con TLS) que levanta el user-data de cada instancia.
+$redis = function (string $password, string $db) {
+    return [
+        'server'   => '127.0.0.1',
+        'port'     => '6380',
+        'password' => $password,
+        'database' => $db,
+    ];
+};
+
+$varnishHosts = [];
+foreach (array_filter(explode(',', $secret['varnish_hosts'] ?? '')) as $hp) {
+    [$h, $p] = array_pad(explode(':', $hp, 2), 2, '6081');
+    $varnishHosts[] = ['host' => $h, 'port' => $p];
+}
+
+$queue = !empty($secret['mq_host'])
+    ? ['amqp' => [
+        'host'        => preg_replace('#^amqps://|:\d+$#', '', $secret['mq_host']),
+        'port'        => '5671',
+        'user'        => $secret['mq_user'],
+        'password'    => $secret['mq_password'],
+        'virtualhost' => '/',
+        'ssl'         => 'true',
+    ]]
+    : ['consumers_wait_for_messages' => 0];
+
+$managed = [
+    'backend'  => ['frontName' => $e['ADMIN_FRONTNAME']],
+    'crypt'    => ['key' => $cryptKey],
+    'MAGE_MODE' => 'production',
+    'x-frame-options' => 'SAMEORIGIN',
+    'directories' => ['document_root_is_pub' => true],
+    'db' => [
+        'table_prefix' => '',
+        'connection' => ['default' => [
+            'host'           => $secret['db_host'],
+            'dbname'         => $secret['db_name'],
+            'username'       => $secret['db_user'],
+            'password'       => $secret['db_password'],
+            'model'          => 'mysql4',
+            'engine'         => 'innodb',
+            'initStatements' => 'SET NAMES utf8mb4;',
+            'active'         => '1',
+            'driver_options' => [
+                $sslCa     => '/etc/ssl/certs/rds-global-bundle.pem',
+                $sslVerify => true,
+            ],
+        ]],
+    ],
+    'resource' => ['default_setup' => ['connection' => 'default']],
+    'session' => [
+        'save'  => 'redis',
+        'redis' => [
+            'host' => 'tls://' . $secret['session_host'], 'port' => '6379', 'password' => $secret['session_password'],
+            'timeout' => '2.5', 'persistent_identifier' => '', 'database' => '0',
+            'compression_threshold' => '2048', 'compression_library' => 'gzip', 'log_level' => '1',
+            'max_concurrency' => '20', 'break_after_frontend' => '5', 'break_after_adminhtml' => '30',
+            'first_lifetime' => '600', 'bot_first_lifetime' => '60', 'bot_lifetime' => '7200',
+            'disable_locking' => '1', 'min_lifetime' => '60', 'max_lifetime' => '2592000',
+        ],
+    ],
+    'cache' => [
+        'frontend' => [
+            'default' => [
+                'id_prefix'       => 'm2_',
+                'backend'         => 'redis',
+                'backend_options' => $redis($secret['cache_password'], '0'),
+            ],
+            'page_cache' => [
+                'id_prefix'       => 'm2_',
+                'backend'         => 'redis',
+                'backend_options' => $redis($secret['cache_password'], '1'),
+            ],
+        ],
+        'allow_parallel_generation' => false,
+    ],
+    'lock'  => ['provider' => 'db'],
+    'queue' => $queue,
+    'cron_consumers_runner' => [
+        'cron_run' => true, 'max_messages' => 1000, 'consumers' => [], 'only_spawn_when_messages_available' => 1,
+    ],
+    'http_cache_hosts' => $varnishHosts,
+    'downloadable_domains' => [$host],
+    // Configuración fijada por la infraestructura (queda bloqueada en el admin)
+    'system' => ['default' => [
+        'web' => [
+            'unsecure' => ['base_url' => $baseUrl],
+            'secure'   => ['base_url' => $baseUrl, 'use_in_frontend' => '1', 'use_in_adminhtml' => '1'],
+        ],
+        'catalog' => ['search' => [
+            'engine'                     => 'opensearch',
+            'opensearch_server_hostname' => 'https://' . $secret['opensearch_host'],
+            'opensearch_server_port'     => '443',
+            'opensearch_enable_auth'     => '1',
+            'opensearch_username'        => $secret['opensearch_user'],
+            'opensearch_password'        => $secret['opensearch_password'],
+            'opensearch_index_prefix'    => 'magento_' . $e['MAGENTO_ENV'],
+            'opensearch_server_timeout'  => '15',
+        ]],
+        'system' => ['full_page_cache' => [
+            'caching_application' => '2',
+            'varnish' => [
+                'backend_host' => '127.0.0.1',
+                'backend_port' => '8081',
+                'access_list'  => $e['VPC_CIDR'],
+                'grace_period' => '300',
+            ],
+        ]],
+    ]],
+];
+
+$env = array_replace_recursive($current, $managed);
+// Listas que deben reemplazarse completas (no mezclarse)
+$env['http_cache_hosts']     = $managed['http_cache_hosts'];
+$env['downloadable_domains'] = $managed['downloadable_domains'];
+$env['queue']                = $managed['queue'];
+$env['install']['date']      = $current['install']['date'] ?? gmdate('D, d M Y H:i:s +0000');
+if (empty($current['cache_types'])) {
+    $env['cache_types'] = array_fill_keys([
+        'config', 'layout', 'block_html', 'collections', 'reflection', 'db_ddl', 'compiled_config',
+        'eav', 'customer_notification', 'config_integration', 'config_integration_api',
+        'full_page', 'config_webservice', 'translate',
+    ], 1);
+}
+
+$php = "<?php\nreturn " . var_export($env, true) . ";\n";
+$tmp = $envFile . '.tmp.' . getmypid();
+file_put_contents($tmp, $php);
+chmod($tmp, 0660);
+@chown($tmp, 'www-data');
+@chgrp($tmp, 'www-data');
+rename($tmp, $envFile);
+echo "env.php actualizado en $envFile\n";

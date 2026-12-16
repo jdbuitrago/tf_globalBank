@@ -1,0 +1,88 @@
+#!/bin/bash
+# Arranque de una instancia Magento (web o deploy). Toda la lógica vive en la AMI base
+# (/usr/local/bin/magento-bootstrap); aquí solo se pasan los datos del ambiente (sin secretos).
+set -euxo pipefail
+
+cat > /etc/magento.env <<'ENV'
+MAGENTO_ENV=${environment}
+MAGENTO_ROLE=${role}
+AWS_REGION=${region}
+SSM_PREFIX=${ssm_prefix}
+APP_SECRET_ARN=${app_secret_arn}
+BUILD_SECRET_ARN=${build_secret_arn}
+ARTIFACT_BUCKET=${artifact_bucket}
+BACKUP_BUCKET=${backup_bucket}
+EFS_ID=${efs_id}
+ASG_NAME=${asg_name}
+LOG_PREFIX=${log_prefix}
+BASE_URL=${base_url}
+ADMIN_FRONTNAME=${admin_frontname}
+MAGENTO_LOCALES="${magento_locales}"
+MAGENTO_EDITION=${magento_edition}
+MAGENTO_VERSION=${magento_version}
+CODE_REPO_URL=${code_repo_url}
+INSTALL_LANGUAGE=${install_language}
+INSTALL_CURRENCY=${install_currency}
+INSTALL_TIMEZONE=${install_timezone}
+SWITCH_DOC=${switch_doc}
+VARNISH_DOC=${varnish_doc}
+ENV
+chmod 644 /etc/magento.env
+
+# Túnel TLS hacia la caché (ElastiCache Valkey). La caché de Magento 2.4.9 (Symfony + Predis) no
+# soporta TLS: Magento usa 127.0.0.1:6380 y stunnel cifra hasta ElastiCache verificando el certificado.
+command -v stunnel4 >/dev/null || { apt-get update -y && apt-get install -y stunnel4; }
+install -d /etc/stunnel
+cat > /etc/stunnel/magento-cache.conf <<'CONF'
+foreground = yes
+pid =
+debug = warning
+[valkey-cache]
+client = yes
+accept = 127.0.0.1:6380
+connect = ${cache_host}:6379
+delay = yes
+verifyChain = yes
+CAfile = /etc/ssl/certs/ca-certificates.crt
+checkHost = ${cache_host}
+sslVersionMin = TLSv1.2
+CONF
+cat > /etc/systemd/system/magento-cache-tunnel.service <<'UNIT'
+[Unit]
+Description=Tunel TLS local hacia la cache de Magento (ElastiCache)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/stunnel4 /etc/stunnel/magento-cache.conf
+Restart=always
+RestartSec=2
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now magento-cache-tunnel.service
+
+%{ if role == "deploy" ~}
+# Config global de Composer (COMPOSER_HOME de www-data): avisos de seguridad aceptados
+install -d -o www-data -g www-data -m 700 /var/www/.composer
+cat > /var/www/.composer/config.json <<'JSON'
+${composer_config}
+JSON
+chown www-data:www-data /var/www/.composer/config.json
+chmod 600 /var/www/.composer/config.json
+
+%{ endif ~}
+# Scripts de Magento desde S3 (Terraform los sube en cada apply): reemplazan los de la AMI
+%{ for src, f in deploy_tooling ~}
+aws s3 cp --region ${region} --only-show-errors "s3://${artifact_bucket}/tooling/${src}" "${f.dest}"
+chmod ${f.mode} "${f.dest}"
+%{ endfor ~}
+
+/usr/local/bin/magento-bootstrap

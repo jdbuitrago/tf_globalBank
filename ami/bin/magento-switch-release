@@ -1,0 +1,51 @@
+#!/bin/bash
+# Activa una release en esta instancia: la descarga de S3 (si no está), enlaza lo compartido
+# (EFS: media, env.php, config.php), cambia el symlink /var/www/current y recarga PHP y nginx.
+# Lo llaman magento-bootstrap (al arrancar) y el documento SSM magento-<env>-switch-release (en cada deploy).
+set -euo pipefail
+# shellcheck disable=SC1091
+. /usr/local/lib/magento/common.sh
+SHA=${1:?uso: magento-switch-release <sha>}
+[[ "$SHA" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "sha inválido"; exit 1; }
+
+mountpoint -q "$EFS_ROOT" || mount_efs
+REL="/var/www/releases/$SHA"
+
+if [ ! -f "$REL/.complete" ]; then
+  log "descargando release $SHA"
+  rm -rf "$REL.tmp"
+  install -d -o www-data -g www-data "$REL.tmp"
+  aws s3 cp "s3://$ARTIFACT_BUCKET/releases/release-$SHA.tar.gz" - | as_www tar -xz -C "$REL.tmp"
+  rm -rf "$REL"
+  mv "$REL.tmp" "$REL"
+  as_www touch "$REL/.complete"
+fi
+
+link_shared "$REL"
+
+# nginx: usa el nginx.conf.sample de la release (si cambia entre versiones de Magento, se actualiza solo)
+if [ -f "$REL/nginx.conf.sample" ]; then
+  cp "$REL/nginx.conf.sample" /etc/nginx/magento/app.conf.new
+  mv /etc/nginx/magento/app.conf.new /etc/nginx/magento/app.conf
+fi
+
+ln -sfn "$REL" /var/www/current.tmp
+mv -Tf /var/www/current.tmp /var/www/current
+chown -h www-data:www-data /var/www/current
+
+# Recarga (o arranca, si no está corriendo) y, si falla, deja el motivo en el log del deploy
+recargar() {
+  if ! systemctl reload-or-restart "$1"; then
+    log "ERROR: no se pudo recargar $1"
+    systemctl status "$1" --no-pager -l 2>&1 | tail -n 20 || true
+    journalctl -u "$1" -n 30 --no-pager 2>&1 || true
+    return 1
+  fi
+}
+nginx -t 2>&1
+recargar "$FPM_SERVICE"   # limpia OPcache (validate_timestamps = 0)
+recargar nginx
+
+# Conserva las 3 releases más recientes además de la activa
+ls -1dt /var/www/releases/*/ 2>/dev/null | sed 's#/$##' | grep -vx "$REL" | tail -n +4 | xargs -r rm -rf
+log "release $SHA activa"

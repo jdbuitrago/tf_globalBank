@@ -1,0 +1,26 @@
+#!/bin/bash
+# Lifecycle hook "wait-for-cron": cuando el ASG va a terminar esta instancia (scale-in, instance refresh
+# o reemplazo), deja de lanzar cron, espera hasta 9 min a que terminen los procesos bin/magento y avisa al ASG.
+set -uo pipefail
+# shellcheck disable=SC1091
+. /usr/local/lib/magento/common.sh
+
+while true; do
+  STATE=$(imds meta-data/autoscaling/target-lifecycle-state 2>/dev/null || true)
+  if [ "$STATE" = "Terminated" ]; then
+    log "lifecycle: el ASG va a terminar la instancia; drenando cron"
+    touch /run/magento-draining
+    for _ in $(seq 1 54); do
+      pgrep -f "bin/magento" >/dev/null || break
+      sleep 10
+    done
+    aws autoscaling complete-lifecycle-action \
+      --lifecycle-hook-name wait-for-cron \
+      --auto-scaling-group-name "$ASG_NAME" \
+      --instance-id "$(imds meta-data/instance-id)" \
+      --lifecycle-action-result CONTINUE
+    log "lifecycle: hook completado"
+    exit 0
+  fi
+  sleep 10
+done

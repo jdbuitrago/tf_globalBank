@@ -1,0 +1,17 @@
+# Terraform: el lock file (.terraform.lock.hcl) SÍ se versiona
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+# Planes guardados: contienen las variables TF_VAR_* (credenciales) en texto plano
+infra/terraform/plan
+infra/terraform/plan.txt
+*.tfplan
+
+# Packer
+packer/manifest.json
+packer_cache/
+
+# Sistema
+.DS_Store

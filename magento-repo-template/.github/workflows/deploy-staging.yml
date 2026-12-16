@@ -1,0 +1,64 @@
+# Deploy a staging en cada push a la rama staging (o a mano desde Actions → Run workflow).
+#
+# GitHub Actions no construye nada: empaqueta el commit (git archive), asume por OIDC (sin llaves
+# guardadas) el rol de AWS magento-staging-github-deploy, sube el paquete a S3 y lanza la EC2
+# temporal de deploy dentro de la VPC. La EC2 toma el código de S3 (no necesita acceso a GitHub ni
+# tokens de ningún usuario), hace composer install, actualiza la base, compila, publica la release
+# en el ASG web y en Varnish, y se apaga. El job espera el resultado.
+#
+# Configuración del repositorio (Settings → Secrets and variables → Actions → Variables):
+#   AWS_DEPLOY_ROLE_ARN = salida github_deploy_role_arn del Terraform de infraestructura
+#   AWS_REGION          = us-east-1 (opcional)
+name: Deploy staging
+
+on:
+  push:
+    branches: [staging]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-staging # un deploy a la vez; los siguientes esperan su turno
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+
+  deploy:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    permissions:
+      id-token: write # token OIDC para AWS (solo este job)
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # Solo imprime iss/sub/aud (nunca el token): deben coincidir con la confianza del rol en Terraform
+      - name: Claims del token OIDC (diagnóstico)
+        run: |
+          T=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          P=$(cut -d. -f2 <<<"$T" | tr '_-' '/+')
+          while [ $(( ${#P} % 4 )) -ne 0 ]; do P="$P="; done
+          base64 -d <<<"$P" | jq '{iss, sub, aud}'
+
+      - name: Credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+          role-duration-seconds: 7200
+          role-session-name: gha-${{ github.run_id }}
+
+      - name: Empaquetar código
+        run: git archive --format=tar.gz -o "$RUNNER_TEMP/source.tar.gz" HEAD
+
+      - name: Deploy ${{ github.sha }}
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+          DEPLOY_TIMEOUT_MIN: "70"
+        run: bash scripts/deploy.sh staging "${{ github.sha }}" --source "$RUNNER_TEMP/source.tar.gz"
