@@ -46,25 +46,31 @@ variable "instance_type" {
 
 locals {
   cfg        = yamldecode(file("${path.root}/../magento.infra.yaml"))
-  name       = "magento-${var.env}"
   ubuntu     = local.cfg.os.ubuntu
   php        = local.cfg.php.version
   build_time = formatdate("YYYYMMDD-hhmm", timestamp())
-  tags = {
-    Name        = "${local.name}-base"
+  # La AMI es una sola para todos los ambientes (staging la prueba; producción usa la misma con
+  # scripts/promote-ami.sh): nombre y etiquetas neutrales. BuiltIn dice dónde se horneó; los ambientes
+  # que la usan quedan en las etiquetas PromotedTo<Ambiente> que pone promote-ami.sh.
+  ami_tags = {
+    Name        = "magento-base"
     Project     = "magento"
-    Environment = var.env
     ManagedBy   = "packer"
-    PackerBuild = local.name
+    BuiltIn     = var.env
     ubuntu      = local.ubuntu
     php_minor   = local.php
     nginx_minor = local.cfg.nginx.version
   }
+  # La instancia temporal de Packer sí es del ambiente donde corre (red, costos)
+  run_tags = merge(local.ami_tags, {
+    Name        = "magento-${var.env}-packer"
+    Environment = var.env
+  })
 }
 
 source "amazon-ebs" "magento" {
   region        = var.region
-  ami_name      = "${local.name}-base-ubuntu${local.ubuntu}-php${local.php}-${local.build_time}"
+  ami_name      = "magento-base-ubuntu${local.ubuntu}-php${local.php}-${local.build_time}"
   instance_type = var.instance_type
 
   # Última Ubuntu LTS oficial de Canonical, arm64, de la versión fijada en el YAML
@@ -107,10 +113,10 @@ source "amazon-ebs" "magento" {
   }
 
   # El rol de deploy solo puede manejar instancias con este tag
-  run_tags        = local.tags
-  run_volume_tags = local.tags
-  tags            = local.tags
-  snapshot_tags   = local.tags
+  run_tags        = local.run_tags
+  run_volume_tags = local.run_tags
+  tags            = local.ami_tags
+  snapshot_tags   = local.ami_tags
 }
 
 build {
@@ -126,7 +132,7 @@ build {
   }
 
   provisioner "shell" {
-    # Ubuntu 26.04 trae sudo-rs, que no soporta -E: las variables se pasan con env
+    # Las variables se pasan con env (no sudo -E): funciona en 24.04 y en 26.04, que trae sudo-rs sin -E
     execute_command = "chmod +x {{ .Path }}; sudo env {{ .Vars }} bash '{{ .Path }}'"
     environment_vars = [
       "PHP_VERSION=${local.php}",

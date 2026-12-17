@@ -49,6 +49,22 @@ data "aws_iam_policy_document" "web" {
     actions   = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath"]
     resources = ["${local.param_arn_prefix}/*"]
   }
+  # Migración: solo la media del ambiente anterior (s3 sync → EFS). Los dumps de base no.
+  statement {
+    sid       = "ReadMigrationMedia"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.backups.arn}/migracion/media/*"]
+  }
+  statement {
+    sid       = "ListMigrationMedia"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.backups.arn]
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["migracion/media/", "migracion/media/*"]
+    }
+  }
   statement {
     sid       = "LifecycleHook"
     actions   = ["autoscaling:CompleteLifecycleAction", "autoscaling:RecordLifecycleActionHeartbeat"]

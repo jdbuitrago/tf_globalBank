@@ -45,6 +45,9 @@ Imperva → ALB público :443 → TG varnish → HAProxy (TLS) → Varnish :6081
   - `env.php` lo genera `magento-render-env` desde el secreto `magento-<env>/app`. Sobrescribe solo lo que administra la infraestructura (DB, Valkey, OpenSearch, Varnish, URLs, admin) y conserva lo que escribe Magento (llave de cifrado y su rotación, `install.date`, `cache_types`).
   - `config.php`: el de EFS manda. Se siembra con el del repositorio la primera vez; `setup:upgrade` agrega los módulos nuevos.
 - **www-data** es dueño de todo Magento: nginx, PHP-FPM, el cron, el build y las sesiones SSM corren como www-data.
+- **Cron de Magento:** cada minuto desde `/etc/cron.d/magento` (no en el crontab de www-data), con `magento-cron`, que se
+  pausa durante el deploy y al apagar la instancia. `bin/magento cron:install` está bloqueado a propósito (www-data está
+  en `/etc/cron.deny`): crearía un segundo cron con jobs duplicados contra una release fija.
 
 ## Credenciales: dónde va cada una
 
@@ -128,7 +131,7 @@ Log: `aws logs tail /magento-staging/deploy --follow`. Resultado: parámetro `/m
 
 | Componente | Versión | Origen |
 | --- | --- | --- |
-| Ubuntu Server | `os.ubuntu` del YAML (26.04 LTS), arm64, todos los parches | AMI oficial de Canonical |
+| Ubuntu Server | `os.ubuntu` del YAML (24.04 LTS), arm64, todos los parches | AMI oficial de Canonical |
 | PHP CLI + FPM | `php.version` (8.5), último parche, extensiones del YAML | PPA ondrej/php |
 | nginx | `nginx.version` (1.30.x), fijado por apt pinning | nginx.org |
 | Composer | 2.x ≥ 2.10, instalador verificado por firma | getcomposer.org |

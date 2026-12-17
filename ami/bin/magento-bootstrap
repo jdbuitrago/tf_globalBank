@@ -33,9 +33,19 @@ configure_nginx() {
 install_cron() {
   cat >/etc/cron.d/magento <<'EOF'
 # Cron de Magento: cada nodo lo corre; Magento bloquea cada grupo en la base de datos (lock.provider = db)
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 * * * * * www-data /usr/local/bin/magento-cron
 EOF
   chmod 644 /etc/cron.d/magento
+  # El único cron de Magento es el de arriba. www-data no puede tener crontab propio: así
+  # `bin/magento cron:install` falla en vez de crear un segundo cron (jobs duplicados contra una
+  # release fija). /etc/cron.deny solo bloquea el comando crontab; /etc/cron.d sigue corriendo.
+  grep -qx www-data /etc/cron.deny 2>/dev/null || echo www-data >>/etc/cron.deny
+  chmod 644 /etc/cron.deny
+  if [ -f /var/spool/cron/crontabs/www-data ]; then
+    log "aviso: www-data tenía crontab propio (¿cron:install?); se elimina"
+    rm -f /var/spool/cron/crontabs/www-data
+  fi
 }
 
 case "$MAGENTO_ROLE" in
@@ -44,14 +54,16 @@ case "$MAGENTO_ROLE" in
     configure_nginx
     systemctl restart "$FPM_SERVICE"
     systemctl restart nginx
+    # Cron y watcher del lifecycle hook ANTES de la release: si activarla falla, la instancia igual queda
+    # con su cron (que no corre mientras no haya release) y con el apagado ordenado.
+    install_cron
+    systemctl enable --now magento-lifecycle-watch
     SHA=$(param current_release)
     if [ -n "$SHA" ] && [ "$SHA" != "none" ]; then
       /usr/local/bin/magento-switch-release "$SHA"
     else
       log "sin release todavía: queda el placeholder (health check 200, sitio 503)"
     fi
-    install_cron
-    systemctl enable --now magento-lifecycle-watch
     log "bootstrap web listo"
     ;;
   deploy)

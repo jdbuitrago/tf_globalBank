@@ -39,6 +39,18 @@ apt-get install -y ca-certificates curl gnupg unzip jq git rsync acl lsb-release
 add-apt-repository -y ppa:ondrej/php
 apt-get update -y
 
+# PHP tiene que venir del PPA. Si el PPA no publica PHP para esta versión de Ubuntu (pasó con 26.04),
+# apt toma en silencio el PHP de Ubuntu, que se queda en un parche viejo: mejor fallar aquí.
+PHP_CANDIDATE=$(apt-cache policy "php${PHP_VERSION}-fpm" | awk '/Candidate:/ {print $2}')
+case "$PHP_CANDIDATE" in
+  *deb.sury.org*) echo "PHP ${PHP_VERSION} desde ppa:ondrej/php: $PHP_CANDIDATE" ;;
+  *)
+    echo "ERROR: php${PHP_VERSION}-fpm no viene de ppa:ondrej/php para ${CODENAME} (candidato: ${PHP_CANDIDATE:-ninguno})."
+    echo "       Use un os.ubuntu que el PPA soporte (magento.infra.yaml)."
+    exit 1
+    ;;
+esac
+
 PKGS=("php${PHP_VERSION}-cli" "php${PHP_VERSION}-fpm" "php${PHP_VERSION}-common")
 for ext in $(jq -r '.[]' <<<"$PHP_EXTENSIONS_JSON"); do
   case "$ext" in

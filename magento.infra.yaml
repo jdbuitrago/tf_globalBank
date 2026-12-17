@@ -4,7 +4,7 @@
 # - Subir de versión menor o mayor = cambiar este archivo, probar en staging y aplicar con Terraform / Packer.
 
 os:
-  ubuntu: "26.04"           # LTS más reciente, arm64 (Graviton). AMI base y Varnish. Volver a "24.04" si un repo aún no lo soporta.
+  ubuntu: "24.04"           # LTS, arm64 (Graviton). AMI base y Varnish. 26.04 cuando el PPA ondrej/php publique PHP para resolute (hoy está vacío y apt cae al PHP 8.5.4 de Ubuntu universe).
 
 magento:
   edition: community        # community | enterprise

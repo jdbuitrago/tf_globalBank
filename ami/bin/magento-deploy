@@ -353,7 +353,7 @@ retener_releases() {
   local keep=3 i=0 key current="releases/release-$SHA.tar.gz"
   local keys
   keys=$(aws s3api list-objects-v2 --bucket "$ARTIFACT_BUCKET" --prefix releases/ \
-    --query 'reverse(sort_by(Contents, &LastModified))[].Key' --output text | tr '\t' '\n' | grep -v '^None$')
+    --query 'reverse(sort_by(Contents, &LastModified))[].Key' --output text | tr '\t' '\n' | { grep -v '^None$' || true; })
   while IFS= read -r key; do
     [ -n "$key" ] || continue
     if [ "$i" -lt "$keep" ] || [ "$key" = "$current" ]; then

@@ -2,11 +2,18 @@
 # Cron de Magento (corre como www-data cada minuto desde /etc/cron.d/magento).
 # No corre si: la instancia se está apagando, no hay release, o el deploy pausó el cron (/magento/<env>/cron_paused = 1).
 set -uo pipefail
+# cron corre con PATH=/usr/bin:/bin y el AWS CLI v2 está en /usr/local/bin
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # shellcheck disable=SC1091
 . /etc/magento.env
+LOG=/var/www/shared/var/log/magento.cron.log
 [ -f /run/magento-draining ] && exit 0
 [ -x /var/www/current/bin/magento ] || exit 0
-PAUSED=$(aws ssm get-parameter --region "$AWS_REGION" --name "$SSM_PREFIX/cron_paused" \
-  --query Parameter.Value --output text 2>/dev/null || echo 1)
+if ! PAUSED=$(aws ssm get-parameter --region "$AWS_REGION" --name "$SSM_PREFIX/cron_paused" \
+  --query Parameter.Value --output text 2>&1); then
+  # Ante la duda no corre (podría haber un deploy en curso), pero deja el motivo a la vista
+  echo "[$(date -u +%FT%TZ)] magento-cron: no se pudo leer $SSM_PREFIX/cron_paused: $PAUSED" >>"$LOG"
+  exit 0
+fi
 [ "$PAUSED" = "0" ] || exit 0
-exec php /var/www/current/bin/magento cron:run >>/var/www/shared/var/log/magento.cron.log 2>&1
+exec php /var/www/current/bin/magento cron:run >>"$LOG" 2>&1

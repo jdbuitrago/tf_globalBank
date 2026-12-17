@@ -46,6 +46,7 @@ nginx -t 2>&1
 recargar "$FPM_SERVICE"   # limpia OPcache (validate_timestamps = 0)
 recargar nginx
 
-# Conserva las 3 releases más recientes además de la activa
-ls -1dt /var/www/releases/*/ 2>/dev/null | sed 's#/$##' | grep -vx "$REL" | tail -n +4 | xargs -r rm -rf
+# Conserva las 3 releases más recientes además de la activa. El `|| true` importa: en una instancia
+# nueva solo existe la activa, grep -v no deja líneas y sale con 1, y con pipefail eso abortaba el script.
+ls -1dt /var/www/releases/*/ 2>/dev/null | sed 's#/$##' | { grep -vx "$REL" || true; } | tail -n +4 | xargs -r rm -rf
 log "release $SHA activa"

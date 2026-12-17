@@ -36,6 +36,9 @@ echo "==> AMI creada: $AMI"
 
 aws ssm put-parameter --region "$REGION" --name "/magento/$ENV/ami_id" \
   --type String --data-type aws:ec2:image --value "$AMI" --overwrite >/dev/null
+# Mismas etiquetas que promote-ami.sh: qué ambientes usan esta AMI
+ENV_TAG="PromotedTo$(tr '[:lower:]' '[:upper:]' <<<"${ENV:0:1}")${ENV:1}"
+aws ec2 create-tags --region "$REGION" --resources "$AMI" --tags "Key=$ENV_TAG,Value=$(date -u +%FT%TZ)"
 echo "==> Publicada en /magento/$ENV/ami_id"
 
 if [ -n "$ASG" ]; then

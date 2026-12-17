@@ -22,11 +22,15 @@ read -r -p "¿Promover? [s/N] " OK
 aws_ ssm put-parameter --name /magento/production/ami_id --type String --data-type aws:ec2:image \
   --value "$AMI" --overwrite >/dev/null
 aws_ ec2 create-tags --resources "$AMI" --tags "Key=PromotedToProduction,Value=$(date -u +%FT%TZ)"
+# Etiqueta también los snapshots de la AMI (para saber que producción depende de ellos)
+SNAPS=$(aws_ ec2 describe-images --image-ids "$AMI" --query 'Images[0].BlockDeviceMappings[].Ebs.SnapshotId' --output text)
+# shellcheck disable=SC2086
+[ -z "$SNAPS" ] || aws_ ec2 create-tags --resources $SNAPS --tags "Key=PromotedToProduction,Value=$(date -u +%FT%TZ)"
 echo "==> Publicada en /magento/production/ami_id (rollback: scripts/promote-ami.sh $CURRENT)"
 
 if aws_ autoscaling describe-auto-scaling-groups --auto-scaling-group-names magento-production-web \
   --query 'AutoScalingGroups[0].AutoScalingGroupName' --output text 2>/dev/null | grep magento-production-web >/dev/null; then
   aws_ autoscaling start-instance-refresh --auto-scaling-group-name magento-production-web \
-    --preferences '{"MinHealthyPercentage":66,"InstanceWarmup":120}' >/dev/null
+    --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":200,"InstanceWarmup":120}' >/dev/null
   echo "==> Instance refresh de magento-production-web en curso"
 fi
