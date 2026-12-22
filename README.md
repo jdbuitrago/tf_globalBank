@@ -98,13 +98,15 @@ aws elbv2 modify-listener --listener-arn <listener 443 del ALB interno> \
 ```
 
 ### 4. Datos (opcional) y primer deploy
-- Para importar la base revisada del 2.4.3: súbela a `s3://<backup_bucket>/import/magento.sql.gz`.
-- Media revisada: `aws s3 sync` a EFS desde una sesión en una instancia web (`/mnt/efs/media`).
+- Migración desde el 2.4.3 (media y base, procedimiento manual y problemas conocidos): [docs/migracion-243.md](docs/migracion-243.md).
+- Importación automática de la base: si la base está vacía y existe `s3://<backup_bucket>/import/magento.sql.gz`,
+  el deploy la importa y rota la llave de cifrado (requiere `TF_VAR_magento_crypt_key` con la llave del 2.4.3).
 
+El deploy normal lo dispara GitHub Actions al hacer push a la rama del ambiente. A mano:
 ```bash
-scripts/deploy.sh staging main         # rama, tag o commit
+scripts/deploy.sh staging <sha> --source codigo.tar.gz   # o "scripts/deploy.sh staging" para repetir el último
 ```
-La EC2 de deploy: baja el código (git o `composer create-project` de Magento 2.4.9 si no hay repositorio),
+La EC2 de deploy: baja el código de S3 (o `composer create-project` de Magento 2.4.9 si aún no hay release),
 genera `env.php`/`config.php` en EFS, importa la base o instala Magento si está vacía, corre `setup:upgrade`,
 compila, publica el artefacto y el VCL, cambia la release en todo el ASG y en Varnish, y se apaga.
 Log: `aws logs tail /magento-staging/deploy --follow`. Resultado: parámetro `/magento/staging/last_deploy_status`.
@@ -126,6 +128,10 @@ Log: `aws logs tail /magento-staging/deploy --follow`. Resultado: parámetro `/m
 - Releases en S3: se conservan siempre la activa y las 3 más recientes (sin importar su antigüedad); el resto
   se borra a los 7 días de quedar retirado.
 - Dejar viva la EC2 de deploy para depurar: parámetro `/magento/staging/keep_deploy_instance = 1`.
+- Cambios a mano en `env.php` o `config.php` (EFS): PHP-FPM tiene `opcache.validate_timestamps = 0` y no los
+  ve hasta recargarlo. Después de editarlos: `systemctl restart php8.5-fpm` en **todas** las instancias web.
+- `bin/magento` siempre como www-data (`sudo -u www-data php bin/magento ...`): como root deja archivos que la
+  web no puede escribir.
 
 ## Lo que lleva la AMI base
 
