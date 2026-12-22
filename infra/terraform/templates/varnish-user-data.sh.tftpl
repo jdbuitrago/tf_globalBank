@@ -24,6 +24,8 @@ cat > /etc/haproxy/haproxy.cfg <<'CFG'
 global
   log /dev/log local0
   maxconn 20000
+  # Por defecto 16k: X-Magento-Tags del backend puede pasar de eso (Varnish acepta hasta 64k)
+  tune.bufsize 81920
 
 defaults
   mode http

@@ -26,6 +26,10 @@ link_shared "$REL"
 # nginx: usa el nginx.conf.sample de la release (si cambia entre versiones de Magento, se actualiza solo)
 if [ -f "$REL/nginx.conf.sample" ]; then
   cp "$REL/nginx.conf.sample" /etc/nginx/magento/app.conf.new
+  # El sample trae fastcgi_buffer_size 32k: no alcanza para X-Magento-Tags en páginas con
+  # muchos productos/categorías ("upstream sent too big header" → 502). Varnish acepta hasta 64k.
+  sed -i -E 's/fastcgi_buffer_size [0-9]+k;/fastcgi_buffer_size 64k;/; s/fastcgi_buffers [0-9]+ [0-9]+k;/fastcgi_buffers 16 32k;/' \
+    /etc/nginx/magento/app.conf.new
   mv /etc/nginx/magento/app.conf.new /etc/nginx/magento/app.conf
 fi
 

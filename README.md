@@ -49,6 +49,34 @@ Imperva → ALB público :443 → TG varnish → HAProxy (TLS) → Varnish :6081
   pausa durante el deploy y al apagar la instancia. `bin/magento cron:install` está bloqueado a propósito (www-data está
   en `/etc/cron.deny`): crearía un segundo cron con jobs duplicados contra una release fija.
 
+### Tamaño de headers de respuesta (X-Magento-Tags)
+
+Con Varnish, Magento manda en `X-Magento-Tags` un tag por cada producto, categoría y bloque de la página, y Varnish
+los usa para purgar. Ese header viaja desde PHP hasta Varnish por cada salto, y cada uno tiene su propio límite:
+
+| Salto | Límite | Dónde se configura |
+|---|---|---|
+| nginx ← PHP-FPM | `fastcgi_buffer_size 64k`, `fastcgi_buffers 16 32k` | `magento-switch-release` (ajusta el `nginx.conf.sample` de la release, que trae 32k) |
+| **ALB interno** | **32 KB en total de headers de respuesta. Límite fijo de AWS, no se puede cambiar** | — |
+| HAProxy (Varnish → ALB interno) | `tune.bufsize 81920` (por defecto 16k) | `varnish-user-data.sh.tftpl` |
+| Varnish | `http_resp_hdr_len=65536`, `http_resp_size=98304`, `workspace_backend=256k` | `varnish-user-data.sh.tftpl` |
+
+nginx, HAProxy y Varnish aceptan hasta unos 64 KB. **El límite real es el del ALB interno: 32 KB.** Una página que lo
+pase responde 502. Si el corte es en nginx, aparece en `/var/log/nginx/error.log` como
+`upstream sent too big header`. Si el corte es en el ALB, aparece como 502 sin rastro en nginx.
+
+Una página normal queda por debajo de 7 KB. Si una pasa de 32 KB, la causa es un bloque que declara demasiados tags y
+no se arregla subiendo límites. El caso típico es un bloque o widget que hereda de
+`Magento\Catalog\Block\Product\ListProduct` fuera de una página de categoría. Su `getIdentities()` recorre la
+colección de la categoría raíz y genera un `cat_p_*` por cada producto del catálogo. Así pasó con
+`Omnipro\Widget\Block\Widget\CountDown` (2.600 tags, 34 KB) hasta la versión 1.0.5 del módulo. Para diagnosticar, en una
+instancia web:
+
+```bash
+curl -sk -o /dev/null -D /tmp/h.txt -H 'Host: <dominio>' https://127.0.0.1/<ruta> && wc -c /tmp/h.txt
+grep -i '^x-magento-tags' /tmp/h.txt | cut -d' ' -f2- | tr -d '\r' | tr ',' '\n' | sed -E 's/_[0-9]+$//' | sort | uniq -c | sort -rn | head
+```
+
 ## Credenciales: dónde va cada una
 
 | Credencial | Dónde | Quién la usa |
